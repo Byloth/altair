@@ -240,6 +240,8 @@ SSE instructions in the verified functions (previous sample, of 6,000): `movaps`
 the integer ones `rcl`, `bts`/`btr`/`btc`, `bsf`/`bsr`, `pushfd`/`popfd`, `sahf`/`lahf`, `cmpsb`,
 `lodsb`. **Translated and deliberately excluded from the comparison:** the transcendental x87 ones, `fprem`,
 `fprem1`. Few occurrences (fewer than 5): `frndint`, `fldpi`, `fucom`, `fiadd`, `fimul`, `fidiv`.
+`rcl`/`rcr` have had their own differential test since 2026-12-09 (see *Rotate through carry*
+above); they remain absent from this sample.
 
 Limits of the sample: appearing in a verified function does not guarantee that the case
 went through that instruction; half of the functions are skipped because they need structured
@@ -292,6 +294,66 @@ inputs that the generator cannot build; the x87 stack always starts empty.
 
 `tools/difftrace.py <exe> 0xADDR <case>` replays a case on the two engines and shows the addresses
 executed, registers and first memory differences.
+
+### Rotate through carry (`rcl`, `rcr`), 2026-12-09
+
+`rcl`/`rcr` were translated but never exercised by the sample above (they are in the list of
+instructions absent from the verified functions), so they got their own test:
+`tools/rotate-test.py`, which needs no game file.
+
+**Semantics the translation implements** (Intel SDM, *RCL/RCR* — `rotate9` and `rotate10` in
+the pseudocode). With `n` the operand width (8, 16 or 32 bits):
+
+- the count is masked with 5 bits, then reduced modulo `n + 1`; the rotation works on an
+  `n + 1`-bit word made of the carry followed by the operand;
+- CF receives the last bit rotated out; with an effective count of 0 the operand and **all**
+  flags are unchanged;
+- OF is defined only for a count of 1 — after the rotation it is
+  `MSB(destination) XOR CF` for `rcl`, `MSB(destination) XOR bit n-2` for `rcr`; the
+  architecture leaves it undefined for every other count and unchanged for a masked count of 0;
+- SF, ZF, AF and PF are not affected;
+- an 8- or 16-bit destination keeps the upper bits of the 32-bit register.
+
+The generated code (`crates/recomp/src/translate.rs`, arm `Rcl | Rcr`) builds the `n + 1`-bit
+word in a `u64`, rotates it, masks it, then extracts CF from bit `n`:
+
+```c
+{ u8 a = (u8)eax, r; u32 k = ((u8)0x1u & 31) % (8 + 1); if (k) { u64 mask = (1ull << (8 + 1)) - 1,
+  w = ((u64)cf << 8) | a; w = ((w << k) | (w >> (8 + 1 - k))) & mask; r = (u8)w;
+  cf = (u32)(w >> 8) & 1; of = ((r >> 7) & 1) ^ cf; SET8L(eax, r); } }
+```
+
+`k` is in `1..n` inside the `if`, so both shift amounts are below the width of `u64` and the
+`u64` intermediate holds all `n + 1` bits: no undefined behaviour (UBSan-clean, see below).
+
+**How it was verified.** `tools/rotate-test.py` generates a 210-function PE32 fixture with
+original bytes — one function per `(rcl|rcr) × width × form × register|memory` combination,
+plus `rcl/rcr cl,cl`, `cx,cl`, `ecx,cl` where the count register is also the destination — and
+translates it with `altair translate --any-exe`. It then compiles the generated C together with
+the runtime into a native driver (so the 80-bit `long double` layout of `Ctx` is the compiler's,
+not ctypes'), runs 112,064 cases — every count 0–255 for the 8-bit register `CL` forms and for
+the alias forms, fifteen boundary counts elsewhere (0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33,
+63, 64, 255, and one function per immediate count), ten operand patterns per width (zero, one,
+maximum signed, MSB, all ones, `0xA5…` alternating, four seeded random values), CF 0/1, four
+initial patterns of the flags the rotation must not change — and compares destination, CF, OF
+(only where the SDM defines it), SF/ZF/AF/PF, the upper register bits, two untouched registers
+and the bytes around a memory operand. Every case is compared against the translation, against
+Unicorn through `harness.py`, and against a spec-derived model of the instruction, so a defect
+in the oracle shows up as well.
+
+| | |
+|---|---|
+| Translation | 210 functions, 5,244 instructions |
+| Cases | 112,064 (27,200 with a defined OF) |
+| Translation vs Unicorn vs model, `-O0` and `-O2` | 0 differences |
+| Same with `-fsanitize=undefined -fno-sanitize-recover=undefined` | 0 differences, 0 diagnostics |
+| Sensitivity (four deliberately broken copies of the generated C: CF bit, RCR OF bit, count modulo, count 0) | all four detected |
+
+**Outcome: no change to the translator.** The existing template is correct for every case
+above. What remains untested here is the propagation of the flags across functions (the
+generated code keeps them in locals, so a `rcl` feeding a `jc` in another function is a
+cross-function question, listed under *Known limits*), and the same check inside the real game
+code: `tools/difftest.py --auto` still needs the game executable and was not run.
 
 ## Guest registers in locals (2026-11-15)
 
@@ -354,7 +416,9 @@ First real use: the Animus version (`runtime.md`). First investigative use: the 
 
 ## Known limits
 
-- Flags not compared directly by the test (only through their effects).
+- Flags not compared directly by the test (only through their effects). The rotate test
+  (`tools/rotate-test.py`) does read them back inside the function (`lahf`, `seto`), but the
+  propagation of flags from one generated function to another is still not tested.
 - `fnstenv`/`fnsave` write only control word, status word and registers.
 - x87 with `long double`: works only on hosts with the 80-bit extended format (x86). ARM and
   wasm will need a software implementation of x87. It is the heaviest constraint on the way to the web.

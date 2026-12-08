@@ -2,6 +2,36 @@
 
 Most recent entries at the top. Each entry: decision, reason, what would make us revisit it.
 
+## 2026-12-09 · `rcl`/`rcr`: keep the translation, add the test
+
+**Decision:** the translator's rotate-through-carry template stays as it is. What is added is the
+differential test `tools/rotate-test.py` and the documentation of the verified semantics
+(`analysis/translator.md`).
+
+**Why:** the instructions were translated (Phase 1, 2026-11-15) but never executed by the
+differential test: `difftest.py --auto` needs the game executable, and `rcl` never appeared in
+the 8,000-function sample. A dedicated test now runs 112,064 cases — all widths and forms,
+every count for the 8-bit CL and alias forms, the boundary counts elsewhere, CF 0/1, four
+patterns of the flags that must not change, memory operands surrounded by sentinels — against
+Unicorn *and* against an SDM-derived model. Zero differences at `-O0` and `-O2`, UBSan clean;
+four deliberately broken copies of the generated C were all detected, so the test can see a
+defect. Changing code that no case contradicts would be a guess, not a fix.
+
+**The test builds its own input:** a 210-function PE32 of original bytes generated in
+`build/rotate/`, translated with `--any-exe`. No game file is read and the hash check of the
+production path is untouched: `--any-exe` is an existing option, used only for an executable
+this tool has just written.
+
+**Consequences:** the test needs `target/release/altair` and a clang (LLVM-MinGW under `opt/`
+or `clang` on `PATH`, `ROTATE_CC` to override); it compiles the generated C into a native
+driver instead of loading it with ctypes, because `Ctx` contains `long double` and the Windows
+`ctypes.c_longdouble` is 8 bytes. Building on Windows without MSVC needs the GNU host toolchain
+plus LLVM-MinGW (`journal.md`, 2026-12-09).
+
+**What would make us revisit it:** a case in the real game functions that disagrees
+(`difftest.py --auto` on a machine with the game), a change to the flag model or to the
+`localize` pass, or a count form the fixture does not encode.
+
 ## 2026-11-15 · Our own Bink decoder in place of ffmpeg
 
 **Decision:** the videos are decoded by `crates/bink`, written by us; `ffmpeg` remains only as
