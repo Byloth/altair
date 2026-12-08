@@ -97,6 +97,31 @@ source ~/.bash_exports && cargo build --release
 
 The scenarios are Python functions at the bottom of the file. Details in `docs/analysis/translator.md`.
 
+## `rotate-test.py`
+
+Differential test for `rcl`/`rcr`, the rotate-through-carry instructions: no game file needed.
+
+```sh
+source ~/.bash_exports && cargo build --release
+.venv/bin/python tools/rotate-test.py                 # -O0 and -O2, about a minute
+.venv/bin/python tools/rotate-test.py --opt -O2 --ubsan
+```
+
+It generates `build/rotate/rotate.exe`, a small PE32 of original bytes with one function per
+form (`rcl`/`rcr` × 8/16/32 bit × immediate-one / `CL` / `imm8` × register / memory, plus the
+three alias forms where the destination is the count register), translates it with
+`altair translate --any-exe`, then compiles the generated C with the runtime into a native
+driver and runs 112,064 cases. Each case is compared on the destination, CF, OF (only where the
+SDM defines it), the flags the rotation must not touch, the upper bits of the register, two
+untouched registers and the bytes around a memory operand, against both Unicorn (through
+`harness.py`) and a model derived from the SDM pseudocode.
+
+`--ubsan` adds `-fsanitize=undefined -fno-sanitize-recover=undefined`, so the first finding
+fails the run. The compiler is `ROTATE_CC` if set, else a `clang` under `opt/` (LLVM-MinGW),
+else `clang` on `PATH`. The driver is native rather than a ctypes library because `Ctx`
+contains `long double` and Windows' `ctypes.c_longdouble` is 8 bytes. Outcome and numbers in
+`docs/analysis/translator.md`.
+
 ## `difftrace.py`
 
 Replays a case of `difftest.py --auto` on the original (with the trace of the addresses
