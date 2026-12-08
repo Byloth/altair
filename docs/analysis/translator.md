@@ -308,9 +308,10 @@ the pseudocode). With `n` the operand width (8, 16 or 32 bits):
   `n + 1`-bit word made of the carry followed by the operand;
 - CF receives the last bit rotated out; with an effective count of 0 the operand and **all**
   flags are unchanged;
-- OF is defined only for a count of 1 — after the rotation it is
-  `MSB(destination) XOR CF` for `rcl`, `MSB(destination) XOR bit n-2` for `rcr`; the
-  architecture leaves it undefined for every other count and unchanged for a masked count of 0;
+- OF is architecturally defined only for a masked count of 0 (unchanged) or 1 (computed): after
+  the rotation it is `MSB(destination) XOR CF` for `rcl`, `MSB(destination) XOR bit n-2` for
+  `rcr`. Any other masked count leaves it undefined, even when the reduction modulo `n + 1`
+  makes the actual rotation a no-op (count 9 on a byte);
 - SF, ZF, AF and PF are not affected;
 - an 8- or 16-bit destination keeps the upper bits of the 32-bit register.
 
@@ -331,23 +332,39 @@ original bytes — one function per `(rcl|rcr) × width × form × register|memo
 plus `rcl/rcr cl,cl`, `cx,cl`, `ecx,cl` where the count register is also the destination — and
 translates it with `altair translate --any-exe`. It then compiles the generated C together with
 the runtime into a native driver (so the 80-bit `long double` layout of `Ctx` is the compiler's,
-not ctypes'), runs 112,064 cases — every count 0–255 for the 8-bit register `CL` forms and for
+not ctypes'), runs 241,824 cases — every count 0–255 for the 8-bit register `CL` forms and for
 the alias forms, fifteen boundary counts elsewhere (0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33,
-63, 64, 255, and one function per immediate count), ten operand patterns per width (zero, one,
-maximum signed, MSB, all ones, `0xA5…` alternating, four seeded random values), CF 0/1, four
-initial patterns of the flags the rotation must not change — and compares destination, CF, OF
-(only where the SDM defines it), SF/ZF/AF/PF, the upper register bits, two untouched registers
-and the bytes around a memory operand. Every case is compared against the translation, against
-Unicorn through `harness.py`, and against a spec-derived model of the instruction, so a defect
-in the oracle shows up as well.
+63, 64, 255, and one function per immediate count), six fixed operand patterns per width (zero,
+one, maximum signed, MSB, all ones, `0xA5…` alternating) plus four fresh random values per count,
+CF 0/1 and initial OF 0/1 varied independently, six initial patterns of the flags the rotation
+must not change (none, each single flag, all) — and compares destination, CF, OF (only where the
+SDM defines it), SF/ZF/AF/PF, the upper register bits, `ecx`, two untouched registers and the
+bytes around a memory operand. The memory forms rotate the same values as the register forms: the
+operand bytes at `0x30` of the record are built from the case value, not from a fixed constant.
+Every case is compared against the translation, against Unicorn through `harness.py`, and
+against a spec-derived model of the instruction, so a defect in the oracle shows up as well.
 
 | | |
 |---|---|
 | Translation | 210 functions, 5,244 instructions |
-| Cases | 112,064 (27,200 with a defined OF) |
+| Cases | 241,824 (39,264 with a defined OF) |
 | Translation vs Unicorn vs model, `-O0` and `-O2` | 0 differences |
 | Same with `-fsanitize=undefined -fno-sanitize-recover=undefined` | 0 differences, 0 diagnostics |
-| Sensitivity (four deliberately broken copies of the generated C: CF bit, RCR OF bit, count modulo, count 0) | all four detected |
+| `tools/rotate-test.py --selfcheck` | 15 checks pass on Windows, 16 elsewhere (no compiler, no Unicorn needed) |
+| Sensitivity (six deliberately broken copies of the generated C: CF bit, RCR OF bit, RCL OF bit, count modulo, count 0, missing carry bit) | all six detected, 1,224–63,744 mismatching cases each |
+
+**Review corrections, 2026-12-09 (second round).** An independent review of the first version of
+the test found six defects in the test itself, none in the translator. They are recorded here
+because each one made the test weaker than it looked:
+
+| Finding | Root cause | Correction | Verification |
+|---|---|---|---|
+| OF compared on the reduced count | `of_defined` returned true when the reduction modulo `n + 1` gave 1 (count 9 on a byte rotates by 0 and was counted as defined) | `of_defined(count)` is `(count & 31) in (0, 1)`; the model returns `None` for other counts | selfcheck asserts 9, 16 and 255 are undefined; full matrix |
+| Memory operands never varied | the record's operand bytes were the constant `0x1122334455667788` | the operand bytes are built per case from the case value | selfcheck asserts more than ten distinct operand bytes; the matrix compares the memory bytes |
+| Reference model duplicated the translator | the model rotated the whole `n + 1`-bit word exactly like the generated C, so a shared conceptual error would agree with itself | the model rotates one bit at a time in a loop | hand-derived known answers in selfcheck; the case matrix |
+| Random values and initial flags did not vary enough | four values per width came from one fixed table and initial OF was always 0 | per-function seeded stream, fresh high bits above the operand per case, six flag patterns × CF × OF = 24 combinations | selfcheck asserts every pattern and every `(CF, OF)` pair; the matrix |
+| Discovery could pick a Windows binary on Linux/WSL | `clang.exe` and `altair.exe` were searched unconditionally | the `.exe` suffix follows `os.name`; `clang` comes from `opt/*/bin/clang`, then `PATH`; the driver output follows the same rule | selfcheck asserts no `.exe` is chosen off Windows; the Linux path itself was not executed here |
+| Redundant comparisons | both engines were compared with the model *and* with each other, and memory/results were compared twice | one expectation per case, one `differences()` closure per engine; engine-vs-engine comparison removed (it could only fire when the model was wrong, which already fails); unused `MEM_OPERAND`/`effective_count` removed | same 0 differences, and the mutation table still detects every defect |
 
 **Outcome: no change to the translator.** The existing template is correct for every case
 above. What remains untested here is the propagation of the flags across functions (the

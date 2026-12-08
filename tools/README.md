@@ -103,22 +103,29 @@ Differential test for `rcl`/`rcr`, the rotate-through-carry instructions: no gam
 
 ```sh
 source ~/.bash_exports && cargo build --release
-.venv/bin/python tools/rotate-test.py                 # -O0 and -O2, about a minute
+.venv/bin/python tools/rotate-test.py                 # -O0 and -O2, about two minutes
 .venv/bin/python tools/rotate-test.py --opt -O2 --ubsan
+.venv/bin/python tools/rotate-test.py --selfcheck      # regression checks, no compiler needed
 ```
 
 It generates `build/rotate/rotate.exe`, a small PE32 of original bytes with one function per
 form (`rcl`/`rcr` × 8/16/32 bit × immediate-one / `CL` / `imm8` × register / memory, plus the
 three alias forms where the destination is the count register), translates it with
 `altair translate --any-exe`, then compiles the generated C with the runtime into a native
-driver and runs 112,064 cases. Each case is compared on the destination, CF, OF (only where the
-SDM defines it), the flags the rotation must not touch, the upper bits of the register, two
-untouched registers and the bytes around a memory operand, against both Unicorn (through
-`harness.py`) and a model derived from the SDM pseudocode.
+driver and runs 241,824 cases. Each case is compared on the destination, CF, OF (only where the
+SDM defines it: masked count 0 or 1), the flags the rotation must not touch, the upper bits of
+the register, `ecx`, two untouched registers and the bytes around a memory operand, against both
+Unicorn (through `harness.py`) and an independent bit-by-bit model. The memory forms rotate the
+case values themselves, so they are not a constant-operand smoke test.
+
+`--selfcheck` runs the regression checks for the defects found while reviewing the tool (OF rule,
+model independence, memory operand diversity, flag and value variation, platform-aware
+discovery); it needs neither a compiler nor Unicorn and is what should run first after an edit.
 
 `--ubsan` adds `-fsanitize=undefined -fno-sanitize-recover=undefined`, so the first finding
 fails the run. The compiler is `ROTATE_CC` if set, else a `clang` under `opt/` (LLVM-MinGW),
-else `clang` on `PATH`. The driver is native rather than a ctypes library because `Ctx`
+else `clang` on `PATH`; the `.exe` suffix is only used on Windows, so a Linux or WSL shell never
+picks a Windows binary. The driver is native rather than a ctypes library because `Ctx`
 contains `long double` and Windows' `ctypes.c_longdouble` is 8 bytes. Outcome and numbers in
 `docs/analysis/translator.md`.
 

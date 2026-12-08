@@ -2,6 +2,27 @@
 
 Most recent entries at the top. Each entry: decision, reason, what would make us revisit it.
 
+## 2026-12-09 · the rotate test checks the *masked* count and uses an independent model
+
+**Decision:** the reference semantics in `tools/rotate-test.py` is written as a one-bit-at-a-time
+loop, not as the `n + 1`-bit rotation of the translator, and OF is compared only when the masked
+count (`count & 31`) is 0 or 1. Regression checks for both live in `--selfcheck`.
+
+**Why:** a reference implementation that repeats the translator's algorithm cannot catch a
+conceptual error shared by both; a bit-by-bit loop is derived from the definition instead. For
+the flags, the SDM reduces the count modulo `n + 1` only to decide how many bits to rotate; the
+statement "OF is affected only on 1-bit rotates" is about the masked count. An independent review
+showed that comparing OF on the reduced count marked count 9 on a byte (a zero-bit rotation) as
+defined. The same review found that memory operands were a fixed constant, that the initial flags
+and the random values varied too little, that discovery could pick a Windows `.exe` on Linux/WSL,
+and that the engines were compared with each other after both had been compared with the model.
+All six are fixed; the case count went from 112,064 to 241,824 and the mutation set from four to
+six defects, with no difference found at `-O0` or `-O2`.
+
+**Revisit if:** a differential run against the real game code (`difftest.py --auto`, still needing
+the executable) contradicts the model, or another architecture (wasm) gives a different result on
+the same cases.
+
 ## 2026-12-09 · `rcl`/`rcr`: keep the translation, add the test
 
 **Decision:** the translator's rotate-through-carry template stays as it is. What is added is the
@@ -10,12 +31,13 @@ differential test `tools/rotate-test.py` and the documentation of the verified s
 
 **Why:** the instructions were translated (Phase 1, 2026-11-15) but never executed by the
 differential test: `difftest.py --auto` needs the game executable, and `rcl` never appeared in
-the 8,000-function sample. A dedicated test now runs 112,064 cases — all widths and forms,
-every count for the 8-bit CL and alias forms, the boundary counts elsewhere, CF 0/1, four
-patterns of the flags that must not change, memory operands surrounded by sentinels — against
-Unicorn *and* against an SDM-derived model. Zero differences at `-O0` and `-O2`, UBSan clean;
-four deliberately broken copies of the generated C were all detected, so the test can see a
-defect. Changing code that no case contradicts would be a guess, not a fix.
+the 8,000-function sample. A dedicated test now runs 241,824 cases — all widths and forms,
+every count for the 8-bit CL and alias forms, the boundary counts elsewhere, CF and initial OF
+varied independently, six patterns of the flags that must not change, memory operands carrying
+the case values and surrounded by sentinels — against Unicorn *and* against an SDM-derived model.
+Zero differences at `-O0` and `-O2`, UBSan clean; six deliberately broken copies of the generated
+C were all detected, so the test can see a defect. Changing code that no case contradicts would
+be a guess, not a fix.
 
 **The test builds its own input:** a 210-function PE32 of original bytes generated in
 `build/rotate/`, translated with `--any-exe`. No game file is read and the hash check of the

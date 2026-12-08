@@ -15,6 +15,20 @@
   fixture was calling `fixture_function()` without `dest_ecx=True`, so it loaded `eax` from the
   value and `ecx` from the count instead of the other way round. A defect of the test, not of
   the translator.
+- **Review of the test: six defects, all in the test.** An independent review found no problem
+  in the translator but six ways the first version of `tools/rotate-test.py` could have passed
+  while missing a defect: OF was compared on the *reduced* count instead of the masked one
+  (count 9 on a byte is undefined even though it rotates by zero); the memory operands were a
+  fixed constant, so the memory forms only ever saw one value; the reference model rotated the
+  whole `n + 1`-bit word exactly like the translator, so a shared conceptual error would have
+  agreed with itself; random values and initial flags varied too little (one table, OF always
+  0); discovery looked for `clang.exe`/`altair.exe` even on Linux/WSL; and both engines were
+  compared with the model *and* with each other. All six are fixed (bit-by-bit model, per-case
+  operand bytes, per-function seeded stream with six flag patterns × CF × OF, platform suffix
+  from `os.name`, single expectation per case), with a `--selfcheck` mode that needs neither a
+  compiler nor Unicorn. Re-run: 241,824 cases, 39,264 with a defined OF, 0 differences at `-O0`
+  and `-O2`, UBSan clean, and six injected defects detected (1,224–63,744 mismatching cases).
+  → `analysis/translator.md`, `tools/README.md`.
 
 ## 2026-11-14
 
