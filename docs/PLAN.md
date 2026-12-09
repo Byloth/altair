@@ -119,8 +119,8 @@ sample of functions. Status and numbers in `analysis/translator.md`.
 - [x] 80-bit x87 with stack, comparisons, control word: 99.96% of the functions translate
 - [x] `shld`/`shrd`, `rcl`/`rcr`, `rdtsc`, `cpuid`, `pushfd`/`popfd`, `sahf`/`lahf`,
   8- and 16-bit `mul`/`div`, `bsf`/`bsr` (coverage: 89.5% of the functions)
-- [x] `rcl`/`rcr`: targeted differential test (`tools/rotate-test.py`), 112,064 cases,
-  no difference from Unicorn or from the SDM model (2026-12-09) → `analysis/translator.md`
+- [x] `rcl`/`rcr`: targeted differential test (`tools/rotate-test.py`), 241,824 cases
+  at `-O0`, `-O2` and with UBSan, with 0 mismatches (2026-12-09) → `analysis/translator.md`
 - [ ] Targeted scenarios for the remaining instructions translated but not yet verified (`bt*`,
   `bsf`/`bsr`, `pushfd`/`popfd`, `sahf`/`lahf`, `cmpsb`, `lodsb`)
 - [x] MMX (audio mixer) and the last rare instructions: **all 116,077 functions translate**
@@ -133,8 +133,8 @@ sample of functions. Status and numbers in `analysis/translator.md`.
 - [x] Comparison of the x87 state (top of stack and 80-bit registers)
 - [ ] Comparison of the flags; non-empty x87 stack on entry; x87 transcendentals
 - [x] Large sample: 4,201 game functions identical to the original out of 8,000, 0 different
-- [x] `rcl`/`rcr`: dedicated case matrix with a spec model (`tools/rotate-test.py`, no game
-  file needed); the four injected defects it was checked against were all detected
+- [x] `rcl`/`rcr`: dedicated case matrix with an independent model and `--selfcheck`
+  for serialized inputs, OF policy and corrupted driver/Unicorn results. No game file needed.
 - [ ] Structured inputs for the functions skipped today (more than half of the sample)
 
 ### 1.4 Whole image

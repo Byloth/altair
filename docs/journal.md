@@ -15,19 +15,18 @@
   fixture was calling `fixture_function()` without `dest_ecx=True`, so it loaded `eax` from the
   value and `ecx` from the count instead of the other way round. A defect of the test, not of
   the translator.
-- **Review of the test: six defects, all in the test.** An independent review found no problem
-  in the translator but six ways the first version of `tools/rotate-test.py` could have passed
-  while missing a defect: OF was compared on the *reduced* count instead of the masked one
-  (count 9 on a byte is undefined even though it rotates by zero); the memory operands were a
-  fixed constant, so the memory forms only ever saw one value; the reference model rotated the
-  whole `n + 1`-bit word exactly like the translator, so a shared conceptual error would have
-  agreed with itself; random values and initial flags varied too little (one table, OF always
-  0); discovery looked for `clang.exe`/`altair.exe` even on Linux/WSL; and both engines were
-  compared with the model *and* with each other. All six are fixed (bit-by-bit model, per-case
-  operand bytes, per-function seeded stream with six flag patterns × CF × OF, platform suffix
-  from `os.name`, single expectation per case), with a `--selfcheck` mode that needs neither a
-  compiler nor Unicorn. Re-run: 241,824 cases, 39,264 with a defined OF, 0 differences at `-O0`
-  and `-O2`, UBSan clean, and six injected defects detected (1,224–63,744 mismatching cases).
+- **Review follow-up.** The first review found that the test compared OF for byte count 10
+  (masked 10, effective 1). It also found constant memory operands, an oracle model using the
+  same rotation algorithm as the translator, repeated random draws, coupled status flags,
+  platform-blind tool discovery and duplicate comparisons. Initial OF already varied.
+- **Final regression checks.** The test now compares OF on a nonzero full turn as an Altaïr
+  no-op check and reports Unicorn OF changes separately. It verifies both EAX and ECX on every
+  form and reads the memory result directly from its record. Five in-memory mutations were
+  rejected by `--selfcheck` (constant serialized memory, missing serialized SF/ZF/AF/PF,
+  effective-count OF comparison, disabled native checking and a skipped alias ECX slot).
+  Windows validation ran 241,824 cases at both `-O0` and `-O2`, with and without UBSan.
+  All runs passed, including 16,416 full-turn checks per run with 0 Unicorn OF changes.
+  The Rust workspace passed 10 tests.
   → `analysis/translator.md`, `tools/README.md`.
 
 ## 2026-11-14

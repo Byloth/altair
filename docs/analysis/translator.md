@@ -241,7 +241,7 @@ the integer ones `rcl`, `bts`/`btr`/`btc`, `bsf`/`bsr`, `pushfd`/`popfd`, `sahf`
 `lodsb`. **Translated and deliberately excluded from the comparison:** the transcendental x87 ones, `fprem`,
 `fprem1`. Few occurrences (fewer than 5): `frndint`, `fldpi`, `fucom`, `fiadd`, `fimul`, `fidiv`.
 `rcl`/`rcr` have had their own differential test since 2026-12-09 (see *Rotate through carry*
-above); they remain absent from this sample.
+below); they remain absent from this sample.
 
 Limits of the sample: appearing in a verified function does not guarantee that the case
 went through that instruction; half of the functions are skipped because they need structured
@@ -301,19 +301,24 @@ executed, registers and first memory differences.
 instructions absent from the verified functions), so they got their own test:
 `tools/rotate-test.py`, which needs no game file.
 
-**Semantics the translation implements** (Intel SDM, *RCL/RCR* — `rotate9` and `rotate10` in
-the pseudocode). With `n` the operand width (8, 16 or 32 bits):
+**Counts and flags.** For operand width `n` (8, 16 or 32 bits), the masked count is
+`count & 31` and the effective count is the masked count modulo `n + 1`. The operand and
+CF form an `n + 1`-bit ring. A full turn preserves the operand and CF. SF, ZF, AF and PF
+are unaffected. Byte and word register destinations preserve the bits above the operand.
 
-- the count is masked with 5 bits, then reduced modulo `n + 1`; the rotation works on an
-  `n + 1`-bit word made of the carry followed by the operand;
-- CF receives the last bit rotated out; with an effective count of 0 the operand and **all**
-  flags are unchanged;
-- OF is architecturally defined only for a masked count of 0 (unchanged) or 1 (computed): after
-  the rotation it is `MSB(destination) XOR CF` for `rcl`, `MSB(destination) XOR bit n-2` for
-  `rcr`. Any other masked count leaves it undefined, even when the reduction modulo `n + 1`
-  makes the actual rotation a no-op (count 9 on a byte);
-- SF, ZF, AF and PF are not affected;
-- an 8- or 16-bit destination keeps the upper bits of the 32-bit register.
+- **Masked count 0.** The operation preserves the input OF.
+- **Masked count 1.** RCL sets OF to the result's high bit XOR the updated CF. RCR sets OF to
+  the XOR of the two high bits of the result.
+- **Nonzero masked count, effective count 0.** The Intel SDM describes zero-bit RCL/RCR as
+  affecting no flags. Its OF pseudocode takes the undefined branch whenever the masked count
+  differs from 1. We check preservation of input OF here as an Altaïr no-op regression. The
+  tool reports Unicorn's OF changes on this path as observations. The independent review
+  observed preservation on an Intel host in 12,288 such trials and in all 16,416 Unicorn
+  cases. Those observations describe the tested implementations.
+- **Other counts.** The test leaves OF unchecked. Examples with a masked count greater than
+  1 and an effective count of 1 include byte count 10 and word count 18.
+
+[Intel SDM, volume 2B, RCL/RCR/ROL/ROR](https://cdrdv2-public.intel.com/929354/253667-093-sdm-vol-2b.pdf#page=543)
 
 The generated code (`crates/recomp/src/translate.rs`, arm `Rcl | Rcr`) builds the `n + 1`-bit
 word in a `u64`, rotates it, masks it, then extracts CF from bit `n`:
@@ -327,44 +332,42 @@ word in a `u64`, rotates it, masks it, then extracts CF from bit `n`:
 `k` is in `1..n` inside the `if`, so both shift amounts are below the width of `u64` and the
 `u64` intermediate holds all `n + 1` bits: no undefined behaviour (UBSan-clean, see below).
 
-**How it was verified.** `tools/rotate-test.py` generates a 210-function PE32 fixture with
-original bytes — one function per `(rcl|rcr) × width × form × register|memory` combination,
-plus `rcl/rcr cl,cl`, `cx,cl`, `ecx,cl` where the count register is also the destination — and
-translates it with `altair translate --any-exe`. It then compiles the generated C together with
-the runtime into a native driver (so the 80-bit `long double` layout of `Ctx` is the compiler's,
-not ctypes'), runs 241,824 cases — every count 0–255 for the 8-bit register `CL` forms and for
-the alias forms, fifteen boundary counts elsewhere (0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33,
-63, 64, 255, and one function per immediate count), six fixed operand patterns per width (zero,
-one, maximum signed, MSB, all ones, `0xA5…` alternating) plus four fresh random values per count,
-CF 0/1 and initial OF 0/1 varied independently, six initial patterns of the flags the rotation
-must not change (none, each single flag, all) — and compares destination, CF, OF (only where the
-SDM defines it), SF/ZF/AF/PF, the upper register bits, `ecx`, two untouched registers and the
-bytes around a memory operand. The memory forms rotate the same values as the register forms: the
-operand bytes at `0x30` of the record are built from the case value, not from a fixed constant.
-Every case is compared against the translation, against Unicorn through `harness.py`, and
-against a spec-derived model of the instruction, so a defect in the oracle shows up as well.
+**Test matrix.** `tools/rotate-test.py` generates a 210-function PE32 fixture with original
+instruction bytes and translates it with `altair translate --any-exe`. It compiles the generated
+C and runtime into a native driver and checks the results from that driver and Unicorn against
+the bit-by-bit model. The cases cover all 256 counts for the byte register CL forms and the
+aliases `cl,cl`, `cx,cl` and `ecx,cl` in both directions. The other CL and immediate forms
+use 15 boundary counts (0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 255).
+The non-alias forms use six fixed operand patterns and four seeded random draws per count.
+Every operand and count pair tests all 24 initial flag combinations (six SF/ZF/AF/PF patterns
+times both values of CF and OF).
 
-| | |
+The fixture writes EAX and ECX to their own slots, including in the alias forms. The checker
+reads the operand and its guards directly from the returned record. Memory cases initialise
+EAX to a value distinct from the memory operand in the operand-width bits. This exercises the
+memory source and the preservation of EAX independently.
+
+| Check | Result |
 |---|---|
-| Translation | 210 functions, 5,244 instructions |
-| Cases | 241,824 (39,264 with a defined OF) |
-| Translation vs Unicorn vs model, `-O0` and `-O2` | 0 differences |
-| Same with `-fsanitize=undefined -fno-sanitize-recover=undefined` | 0 differences, 0 diagnostics |
-| `tools/rotate-test.py --selfcheck` | 15 checks pass on Windows, 16 elsewhere (no compiler, no Unicorn needed) |
-| Sensitivity (six deliberately broken copies of the generated C: CF bit, RCR OF bit, RCL OF bit, count modulo, count 0, missing carry bit) | all six detected, 1,224–63,744 mismatching cases each |
+| Translation | 210 functions, 4,410 instructions |
+| Cases per run | 241,824 |
+| OF coverage | 39,264 architectural comparisons, 16,416 Altaïr full-turn preservation checks, 186,144 cases with OF unchecked |
+| Clang `-O0` and `-O2` on Windows | 0 mismatches and 0 Unicorn OF changes on full turns |
+| Clang `-O0` and `-O2` with UBSan | 0 mismatches and 0 UBSan failures |
+| `cargo test --workspace --locked --offline` | 10 passed |
+| `tools/rotate-test.py --selfcheck` | Passed on Windows without using the compiler or Unicorn |
 
-**Review corrections, 2026-12-09 (second round).** An independent review of the first version of
-the test found six defects in the test itself, none in the translator. They are recorded here
-because each one made the test weaker than it looked:
+The first review found that effective count 1 was used to decide when to compare OF, that
+memory operands were constant, and that the reference model duplicated the translator's
+rotation algorithm. The random generator was restarted for each draw and the initial
+SF/ZF/AF/PF patterns coupled pairs of flags. The run already varied initial OF. Platform-blind
+discovery could select Windows binaries in WSL. The second review found the missing full-turn
+OF check, the unchecked alias ECX slot and gaps in `--selfcheck`.
 
-| Finding | Root cause | Correction | Verification |
-|---|---|---|---|
-| OF compared on the reduced count | `of_defined` returned true when the reduction modulo `n + 1` gave 1 (count 9 on a byte rotates by 0 and was counted as defined) | `of_defined(count)` is `(count & 31) in (0, 1)`; the model returns `None` for other counts | selfcheck asserts 9, 16 and 255 are undefined; full matrix |
-| Memory operands never varied | the record's operand bytes were the constant `0x1122334455667788` | the operand bytes are built per case from the case value | selfcheck asserts more than ten distinct operand bytes; the matrix compares the memory bytes |
-| Reference model duplicated the translator | the model rotated the whole `n + 1`-bit word exactly like the generated C, so a shared conceptual error would agree with itself | the model rotates one bit at a time in a loop | hand-derived known answers in selfcheck; the case matrix |
-| Random values and initial flags did not vary enough | four values per width came from one fixed table and initial OF was always 0 | per-function seeded stream, fresh high bits above the operand per case, six flag patterns × CF × OF = 24 combinations | selfcheck asserts every pattern and every `(CF, OF)` pair; the matrix |
-| Discovery could pick a Windows binary on Linux/WSL | `clang.exe` and `altair.exe` were searched unconditionally | the `.exe` suffix follows `os.name`; `clang` comes from `opt/*/bin/clang`, then `PATH`; the driver output follows the same rule | selfcheck asserts no `.exe` is chosen off Windows; the Linux path itself was not executed here |
-| Redundant comparisons | both engines were compared with the model *and* with each other, and memory/results were compared twice | one expectation per case, one `differences()` closure per engine; engine-vs-engine comparison removed (it could only fire when the model was wrong, which already fails); unused `MEM_OPERAND`/`effective_count` removed | same 0 differences, and the mutation table still detects every defect |
+The updated selfcheck validates the serialized memory, guards and EFLAGS. It feeds valid and
+corrupted results to the real checker for both engines. In-memory mutations independently
+confirmed that selfcheck fails for constant serialized memory, missing SF/ZF/AF/PF, OF
+checked at effective count 1, disabled native result verification and a skipped alias ECX slot.
 
 **Outcome: no change to the translator.** The existing template is correct for every case
 above. What remains untested here is the propagation of the flags across functions (the

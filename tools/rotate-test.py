@@ -20,10 +20,9 @@ passed only for this generated executable.
 rule, the reference model, memory operand diversity, flag and value variation, platform-aware
 discovery); it needs neither a compiler nor Unicorn.
 
-Expected result: every case identical. In the report, `undefined OF` counts the cases where the
-architecture leaves OF undefined: OF is defined only when the masked rotation count (`count & 31`)
-is 0 or 1, whatever the reduction modulo size + 1 makes the actual rotation. Those cases are not
-compared.
+The C translation and Unicorn are compared with the model on the architectural checks.
+Full turns with a nonzero masked count have a separate OF check for the translator's no-op
+behavior. Unicorn's OF changes on those turns are reported as observations.
 """
 import os
 import random
@@ -42,15 +41,10 @@ BUILD = os.path.join(REPO, 'build', 'rotate')
 TEXT_VA, IMAGE_BASE = 0x1000, 0x00400000
 PAGE = 0x1000
 
-# Guest layout of the C driver (all inside the 4 GB space of altair_mem_create).
-BLOCK, STACK = 0x2000_0000, 0x2001_0000
-SENTINEL = 0x7FFF_0000
-
-# Input record, 64 bytes: the fixture stores its results in the same record.
-#   0x00 value, 0x04 count, 0x08 EFLAGS to load, 0x24/0x28 sentinels for edx/ebx,
-#   0x2C 4 sentinel bytes, 0x30 8 bytes of memory operand, 0x38 8 bytes copied back
-# Output: 0x0C destination, 0x10 ecx, 0x14 LAHF, 0x18 OF, 0x1C edx, 0x20 ebx.
-RECORD = 0x40
+# The fixture reads EAX, ECX and EFLAGS at 0x00, 0x04 and 0x08, and writes EAX, ECX,
+# LAHF, OF, EDX and EBX at 0x0C..0x24. The saved EDX/EBX inputs at 0x24..0x2C and
+# the bytes around the memory operand at 0x30 must be preserved.
+RECORD = 0x38
 
 
 # --- fixture ---------------------------------------------------------------------------------
@@ -103,7 +97,7 @@ def mov_mem_reg(disp, reg):
     return bytes([0x89, 0x40 | (reg << 3) | 6, disp])
 
 
-def fixture_function(op, dest_ecx=False):
+def fixture_function(op):
     """Prologue, rotate, then materialize the observable state in the record.
 
     EFLAGS is loaded with `push [esi+8]`/`popfd`, so the case controls every flag bit.
@@ -114,16 +108,11 @@ def fixture_function(op, dest_ecx=False):
     b += bytes([0xFF, 0x76, 0x08, 0x9D])        # push dword [esi+8]; popfd
     b += mov_reg_mem(2, 0x24)                   # mov edx, [esi+0x24]
     b += mov_reg_mem(3, 0x28)                   # mov ebx, [esi+0x28]
-    if dest_ecx:
-        b += mov_reg_mem(1, 0x00)               # mov ecx, [esi+0]  (value: count is CL)
-        b += mov_reg_mem(0, 0x04)               # mov eax, [esi+4]
-    else:
-        b += mov_reg_mem(0, 0x00)               # mov eax, [esi+0]
-        b += mov_reg_mem(1, 0x04)               # mov ecx, [esi+4]
+    b += mov_reg_mem(0, 0x00)               # mov eax, [esi+0]
+    b += mov_reg_mem(1, 0x04)               # mov ecx, [esi+4]
     b += op
-    b += mov_mem_reg(0x0C, 1 if dest_ecx else 0)
-    if not dest_ecx:
-        b += mov_mem_reg(0x10, 1)
+    b += mov_mem_reg(0x0C, 0)
+    b += mov_mem_reg(0x10, 1)
     b += mov_mem_reg(0x1C, 2)
     b += mov_mem_reg(0x20, 3)
     b += b'\x9F'                                # lahf
@@ -132,10 +121,6 @@ def fixture_function(op, dest_ecx=False):
     b += b'\x0F\x90\xC0'                        # seto al
     b += b'\x0F\xB6\xC0'                        # movzx eax, al
     b += mov_mem_reg(0x18, 0)
-    b += mov_reg_mem(0, 0x30)                   # copy the memory operand back
-    b += mov_mem_reg(0x38, 0)
-    b += mov_reg_mem(0, 0x34)
-    b += mov_mem_reg(0x3C, 0)
     b += b'\x5E\xC3'                            # pop esi; ret
     return bytes(b)
 
@@ -198,7 +183,7 @@ def make_fixture(path):
         # The count register is the destination: CL aliases the rotated byte.
         for width in (8, 16, 32):
             funcs.append(((name, width, 'cl', 0, False, True), TEXT_VA + len(text)))
-            text += fixture_function(op_bytes(name, width, 'cl', dest_ecx=True), dest_ecx=True)
+            text += fixture_function(op_bytes(name, width, 'cl', dest_ecx=True))
             while len(text) % 16:
                 text += b'\xCC'
     with open(path, 'wb') as f:
@@ -228,23 +213,12 @@ def eflags(sf, zf, af, pf, cf, of):
     return (cf & 1) | 2 | (pf << 2) | (af << 4) | (zf << 6) | (sf << 7) | (of << 11)
 
 
-def of_defined(count):
-    """OF is architecturally defined only for a masked count of 0 (unchanged) or 1 (computed).
-
-    The reduction modulo `size + 1` does not matter here: a masked count of 9 on a byte is an
-    undefined OF, even though it rotates by zero bits.
-    """
-    return (count & 31) in (0, 1)
-
-
 def model(name, width, value, count, cf, of_in):
     """Reference semantics, rotating one bit at a time.
 
-    Deliberately independent of the translator's implementation, which rotates the whole
-    `size + 1`-bit word at once: sharing that algorithm would hide a conceptual error common to
-    both. The SDM reduction is applied here as well (mask to 5 bits, then modulo `size + 1`).
-    Returns `(destination, CF, OF)`; OF is meaningful only when `of_defined(count)`, and is
-    `None` otherwise.
+    The translator rotates an entire word in one step. The per-bit model returns the
+    result, CF, and the architecturally compared OF for masked counts 0 and 1.
+    The driver checks OF for other effective-zero rotations separately.
     """
     mask = (1 << width) - 1
     v = value & mask
@@ -273,11 +247,8 @@ def model(name, width, value, count, cf, of_in):
 def make_cases(spec):
     """Builds the records of one function.
 
-    The record always carries the count that the instruction actually applies, so the checker
-    reads it from the same place the fixture does (the `imm` and implicit-one forms ignore the
-    field, but it still describes the case). The memory operand is derived from the case value,
-    so the memory forms run the same matrix as the register forms; the bytes after it stay at
-    `0xA5`, as sentinels.
+    For the CL forms the count comes from the low byte of the ECX input. Immediate counts
+    also appear in the case metadata so the checker can model the instruction.
     """
     name, width, form, imm, memory, dest_ecx = spec
     mask = (1 << width) - 1
@@ -291,20 +262,20 @@ def make_cases(spec):
 
     def add(value, count, cf, of_in, pat):
         wb = width // 8
-        # Bits above the operand must survive the instruction: every case loads a full 32-bit
-        # value and checks the whole register back.
-        operand = (value & mask).to_bytes(wb, 'little') + b'\xA5' * (8 - wb)
         block = bytearray(RECORD)
-        struct.pack_into('<III', block, 0, value & 0xFFFFFFFF, count & 0xFF,
-                         eflags(*pat, cf, of_in) & 0xFFFFFFFF)
+        if dest_ecx:
+            eax, ecx = count, value
+        else:
+            eax, ecx = (value ^ mask) if memory else value, count
+        struct.pack_into('<III', block, 0, eax, ecx, eflags(*pat, cf, of_in))
         struct.pack_into('<II', block, 0x24, 0xDEADBEEF, 0xCAFEBABE)
-        block[0x2C:0x30] = b'\xA5' * 4
-        block[0x30:0x38] = operand
-        out.append((block, (value & 0xFFFFFFFF, count, cf, of_in, pat, operand)))
+        block[0x2C:] = b'\xA5' * 12
+        if memory:
+            block[0x30:0x30 + wb] = (value & mask).to_bytes(wb, 'little')
+        out.append((block, (value, count, cf, of_in, pat)))
 
     def emit(value, count):
-        # Fresh random bits above the operand for every case, so their preservation is not
-        # tested with a single pattern.
+        # Vary the upper bits per operand and count, before testing each flag combination.
         value = (value & mask) | (rng.getrandbits(32) & ~mask)
         for cf, of_in, pat in combos:
             add(value, count, cf, of_in, pat)
@@ -341,7 +312,7 @@ DRIVER = r'''/* C driver: runs the translated functions over a file of records. 
 #include <string.h>
 #include "altair.h"
 
-enum { BLOCK = 0x20000000, STACK = 0x20010000 };
+enum { BLOCK = 0x20000000, STACK = 0x20010000, RECORD = 0x38 };
 
 int main(int argc, char **argv) {
     if (argc != 2) { fprintf(stderr, "usage: driver LIST\n"); return 2; }
@@ -354,10 +325,9 @@ int main(int argc, char **argv) {
         u32 fn = (u32)strtoul(addr_s, 0, 0);
         FILE *in = fopen(in_s, "rb"), *out = fopen(out_s, "wb");
         if (!in || !out) { perror("cases"); return 2; }
-        unsigned char block[0x40];
-        while (fread(block, 1, 0x40, in) == 0x40) {
-            memcpy(mem + BLOCK, block, 0x40);
-            memset(mem + BLOCK + 0x40, 0xCC, 0x40);
+        unsigned char block[RECORD];
+        while (fread(block, 1, RECORD, in) == RECORD) {
+            memcpy(mem + BLOCK, block, RECORD);
             *(u32 *)(mem + STACK) = 0x7FFF0000u;      /* return address: the fixture ends with `ret` */
             *(u32 *)(mem + STACK + 4) = BLOCK;        /* first argument */
             Ctx c;
@@ -370,7 +340,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "trap in %#x: %s at %#x\n", fn, c.trap_msg, c.trap_addr);
                 return 3;
             }
-            fwrite(mem + BLOCK, 1, 0x40, out);
+            fwrite(mem + BLOCK, 1, RECORD, out);
         }
         fclose(in);
         fclose(out);
@@ -480,122 +450,152 @@ def run_unicorn(exe, funcs, cases):
 
 
 def decode(block):
-    v = struct.unpack_from('<IIIIIIIII', block, 0)
-    return {'dest': v[3], 'ecx': v[4], 'lahf': v[5], 'of': v[6], 'edx': v[7], 'ebx': v[8]}
+    return struct.unpack_from('<IIIIII', block, 0x0C)
 
 
-def check(name, funcs, cases, native, oracle):
-    """Compares both engines with the model. Returns `(failures, compared, skipped)`.
-
-    A single expectation per case feeds both engines; comparing the engines with each other as
-    well would be redundant, because every field they expose is already checked against the
-    model.
-    """
-    failures, compared, skipped = [], 0, 0
-    for i, (spec, addr) in enumerate(funcs):
+def check(funcs, cases, native, oracle):
+    """Check both engines against the model and track OF on full turns separately."""
+    failures = []
+    counts = dict(architectural_of=0, full_turns=0, unicorn_of_changes=0, unchecked_of=0)
+    for i, (spec, _) in enumerate(funcs):
         op, width, form, imm, memory, dest_ecx = spec
         mask = (1 << width) - 1
-        wb = width // 8 if memory else 0
-        for k, (block, (value, count, cf, of_in, pat, operand)) in enumerate(cases[i]):
-            got_n = decode(native[i][k * RECORD:(k + 1) * RECORD])
-            got_u = decode(oracle[i][k * RECORD:(k + 1) * RECORD])
-            # A memory operand rotates the bytes in the record, not the value field.
-            op_value = int.from_bytes(operand[:wb], 'little') if memory else value
+        wb = width // 8
+        for k, (block, (value, count, cf, of_in, pat)) in enumerate(cases[i]):
+            eax, ecx = struct.unpack_from('<II', block)
+            operand = block[0x30:0x30 + wb]
+            op_value = int.from_bytes(operand, 'little') if memory else ecx if dest_ecx else eax
             dest, out_cf, out_of = model(op, width, op_value, count, cf, of_in)
-            high = value & ~mask
-            want = {
-                # A register destination keeps the bits above the operand; a memory one leaves
-                # eax alone. The alias form rotates ecx, recorded at 0x0C like the other forms.
-                'dest': (dest | high) if (dest_ecx or not memory) else value,
-                'ecx': None if dest_ecx else count & 0xFF,
-                'lahf': (eflags(*pat, 0, 0) & 0xD4) | out_cf | 2,
-                'of': out_of,
-                'edx': 0xDEADBEEF,
-                'ebx': 0xCAFEBABE,
-            }
-            # 0x30..0x38 is the operand (rewritten for a memory destination) and 0x38..0x40 the
-            # copy the fixture makes of it; 0x2C..0x30 must stay at its sentinel.
-            new_mem = (dest.to_bytes(wb, 'little') + operand[wb:]) if memory else operand
-            want_mem = b'\xA5' * 4 + new_mem + new_mem
+            want_eax, want_ecx = eax, ecx
+            if dest_ecx:
+                want_ecx = (ecx & ~mask) | dest
+            elif not memory:
+                want_eax = (eax & ~mask) | dest
+            want_lahf = (block[0x08] & 0xD4) | out_cf | 2
+            want = (want_eax, want_ecx, want_lahf, out_of, 0xDEADBEEF, 0xCAFEBABE)
+            want_mem = block[0x24:]
+            if memory:
+                want_mem[0x0C:0x0C + wb] = dest.to_bytes(wb, 'little')
 
-            def differences(got):
-                d = []
-                if got['dest'] != want['dest']:
-                    d.append(f'destination {got["dest"]:#x} != {want["dest"]:#x}')
-                if want['ecx'] is not None and got['ecx'] != want['ecx']:
-                    d.append(f'ecx {got["ecx"]:#x} != {want["ecx"]:#x}')
-                if got['lahf'] != want['lahf']:
-                    d.append(f'lahf {got["lahf"]:#x} != {want["lahf"]:#x}')
-                if want['of'] is not None and got['of'] != want['of']:
-                    d.append(f'of {got["of"]} != {want["of"]}')
-                if got['edx'] != want['edx'] or got['ebx'] != want['ebx']:
-                    d.append(f'edx/ebx {got["edx"]:#x}/{got["ebx"]:#x} clobbered')
-                return d
+            def differences(record):
+                return [
+                    f'{field} {got:#x} != {expected:#x}'
+                    for field, got, expected in zip(('eax', 'ecx', 'lahf', 'of', 'edx', 'ebx'),
+                                                    decode(record), want)
+                    if expected is not None and got != expected
+                ]
 
-            dn, du = differences(got_n), differences(got_u)
-            for side, got_mem in (('translation', native), ('oracle', oracle)):
-                mem = got_mem[i][k * RECORD + 0x2C:k * RECORD + RECORD]
-                if mem != want_mem:
-                    (dn if side == 'translation' else du).append(
-                        'memory differs from the expected bytes')
-            if of_defined(count):
-                compared += 1
+            start = k * RECORD
+            n_record = native[i][start:start + RECORD]
+            u_record = oracle[i][start:start + RECORD]
+            dn, du = differences(n_record), differences(u_record)
+            if n_record[0x24:] != want_mem:
+                dn.append(f'memory {n_record[0x24:].hex()} != {want_mem.hex()}')
+            if u_record[0x24:] != want_mem:
+                du.append(f'memory {u_record[0x24:].hex()} != {want_mem.hex()}')
+
+            if out_of is not None:
+                counts['architectural_of'] += 1
+            elif (count & 31) % (width + 1) == 0:
+                # The SDM describes zero-bit rotates as no-ops, while its OF pseudocode
+                # only specifies a new value at masked count 1. Treat a full turn as an
+                # Altaïr no-op regression check. Record the oracle's behavior independently.
+                counts['full_turns'] += 1
+                native_of, = struct.unpack_from('<I', n_record, 0x18)
+                oracle_of, = struct.unpack_from('<I', u_record, 0x18)
+                if native_of != of_in:
+                    dn.append(f'OF on full turn (Altaïr no-op) {native_of} != {of_in}')
+                counts['unicorn_of_changes'] += oracle_of != of_in
             else:
-                skipped += 1
+                counts['unchecked_of'] += 1
+
             if dn or du:
                 detail = (f'{op} width={width} form={form} imm={imm} mem={memory} '
                           f'alias={dest_ecx} value={value:#x} count={count} cf={cf} '
                           f'of_in={of_in} flags={pat}')
                 failures.append((detail, dn, du))
-    return failures, compared, skipped
+    return failures, counts
 
 
 def selfcheck():
-    """Regressions for the defects found in the review of the first version.
-
-    They run without the compiler and without Unicorn, so a future edit that reintroduces one of
-    them fails immediately even on a machine without a compiler:
-    - OF was compared by the reduced rotation count instead of the masked count;
-    - the rotation model duplicated the translator's algorithm instead of being independent;
-    - memory operands always carried the same bytes;
-    - the initial flags did not vary independently and random values were not per case;
-    - discovery could pick a Windows `.exe` on another platform.
-    """
+    """Check serialized inputs and the same result checker used by the full run."""
     def want(cond, what):
         if not cond:
             sys.exit(f'selfcheck: FAILED {what}')
         print(f'  ok  {what}')
 
-    # 1. OF is defined by the masked count, not by the reduced rotation count: for a byte,
-    #    count 9 reduces to 0 but leaves OF undefined, and count 32 is a masked 0.
-    want(of_defined(0) and of_defined(1) and of_defined(33),
-         'OF defined for masked counts 0 and 1')
-    want(not of_defined(9) and not of_defined(16) and not of_defined(255),
-         'OF undefined for other masked counts, even when the rotation is a no-op')
+    for width in (8, 16, 32):
+        wb = width // 8
+        records = make_cases(('rcl', width, 'cl', 0, True, False))
+        flag_words = {}
+        values = set()
+        for block, (value, count, cf, of, pat) in records:
+            eax, ecx, flags = struct.unpack_from('<III', block)
+            operand = int.from_bytes(block[0x30:0x30 + wb], 'little')
+            if operand != value & ((1 << width) - 1) or ecx != count or eax == value:
+                sys.exit(f'selfcheck: FAILED serialized {width}-bit memory input')
+            if block[0x2C:0x30] + block[0x30 + wb:] != b'\xA5' * (12 - wb):
+                sys.exit(f'selfcheck: FAILED serialized {width}-bit sentinels')
+            expected = 2 | sum(bit << pos for bit, pos in zip(pat + (cf, of), (7, 6, 4, 2, 0, 11)))
+            if flags != expected:
+                sys.exit(f'selfcheck: FAILED serialized {width}-bit EFLAGS')
+            values.add(operand)
+            flag_words.setdefault((eax, ecx), set()).add(flags)
+        want(len(values) > len(VALUES[width]), f'serialized {width}-bit memory operands vary')
+        expected_flags = {2 | status | cf | of for status in (0, 0x80, 0x40, 0x10, 4, 0xD4)
+                          for cf in (0, 1) for of in (0, 0x800)}
+        want(all(words == expected_flags for words in flag_words.values()),
+             f'serialized {width}-bit cases contain all 24 initial flag combinations')
 
-    # 2. Known answers of the reference model (derived by hand from the SDM).
-    want(model('rcl', 8, 0x80, 1, 0, 0) == (0x00, 1, 1), 'rcl al,1 of 0x80, CF=0')
-    want(model('rcr', 8, 0x01, 1, 0, 0) == (0x00, 1, 0), 'rcr al,1 of 0x01, CF=0')
-    want(model('rcl', 8, 0x01, 0, 1, 1) == (0x01, 1, 1), 'rcl with masked count 0 changes nothing')
-    want(model('rcl', 8, 0x01, 8, 0, 0) == (0x00, 1, None), 'rcl al,8 equals rcl al,-1')
-    want(model('rcl', 16, 0x8000, 1, 0, 0) == (0x0000, 1, 1), 'rcl ax,1 of 0x8000')
-    want(model('rcl', 32, 0x80000000, 33, 0, 0) == (0, 1, 1), 'rcl eax,33 equals rcl eax,1')
-    want(model('rcr', 32, 0x80000001, 1, 1, 0) == (0xC0000000, 1, 0), 'rcr eax,1 of 0x80000001')
+    want(model('rcl', 8, 0x80, 1, 0, 0) == (0, 1, 1), 'rcl al,1 of 0x80')
+    want(model('rcr', 8, 0x01, 1, 0, 0) == (0, 1, 0), 'rcr al,1 of 0x01')
+    want(model('rcl', 16, 0x8000, 1, 0, 0) == (0, 1, 1), 'rcl ax,1 of 0x8000')
+    want(model('rcl', 32, 0x80000000, 33, 0, 0) == (0, 1, 1), 'rcl eax,33 masks to 1')
+    want(model('rcr', 32, 0x80000001, 1, 1, 0) == (0xC0000000, 1, 0), 'rcr eax,1 with CF=1')
     want(model('rcr', 16, 0x1234, 64, 1, 1) == (0x1234, 1, 1), 'rcr with masked count 0')
-    want(model('rcr', 8, 0x00, 9, 0, 0) == (0x00, 0, None), 'rcr al,9 reduces to no rotation')
 
-    # 3. Memory operands run the same matrix as the registers, and the initial flags vary
-    #    independently of the value and the count.
-    records = make_cases(('rcl', 8, 'cl', 0, True, False))
-    operands = {case[5][:1] for _, case in records}
-    want(len(operands) > 10, f'memory operand takes {len(operands)} distinct values')
-    want({case[4] for _, case in records} == set(FLAG_PATTERNS),
-         'every initial flag pattern is exercised')
-    want({(case[2], case[3]) for _, case in records} == {(0, 0), (0, 1), (1, 0), (1, 1)},
-         'CF and OF are varied independently of the value')
-    want(len({case[0] for _, case in records}) > 10, 'values are not a fixed few')
+    def result(block, eax, ecx):
+        record = bytearray(block)
+        struct.pack_into('<IIIIII', record, 0x0C, eax, ecx, 2, 0, 0xDEADBEEF, 0xCAFEBABE)
+        return record
 
-    # 4. Automatic discovery is platform-aware: no `.exe` where the platform cannot run it.
+    alias = ('rcl', 8, 'cl', 0, False, True)
+    case = next(case for case in make_cases(alias) if case[1][1] == 1)
+    block, (value, _, _, _, _) = case
+    good = result(block, 1, (value & ~0xFF) | 2)
+    failures, _ = check([(alias, 0)], [[case]], [good], [good])
+    want(not failures, 'checker accepts the known alias result')
+    for offset, field in ((0x0C, 'eax'), (0x10, 'ecx'), (0x14, 'lahf'), (0x18, 'of'),
+                          (0x1C, 'edx'), (0x20, 'ebx'), (0x2C, 'memory'), (0x30, 'memory')):
+        bad = bytearray(good)
+        bad[offset] ^= 1
+        failures, _ = check([(alias, 0)], [[case]], [bad], [good])
+        want(len(failures) == 1 and failures[0][1] and not failures[0][2]
+             and failures[0][1][0].startswith(field + ' '),
+             f'checker rejects corrupted native alias {field} at {offset:#04x}')
+        failures, _ = check([(alias, 0)], [[case]], [good], [bad])
+        want(len(failures) == 1 and not failures[0][1] and failures[0][2]
+             and failures[0][2][0].startswith(field + ' '),
+             f'checker reports corrupted Unicorn alias {field} at {offset:#04x}')
+
+    for width, count, classification in ((8, 32, 'architectural_of'), (8, 9, 'full_turns'),
+                                         (16, 17, 'full_turns'), (8, 10, 'unchecked_of'),
+                                         (16, 18, 'unchecked_of')):
+        spec = ('rcl', width, 'imm', count, False, False)
+        case = make_cases(spec)[0]  # operand bits, input CF and input OF are all zero
+        block, (value, _, _, _, _) = case
+        good = result(block, value, count)
+        bad = bytearray(good)
+        bad[0x18] = 1
+        failures, counts = check([(spec, 0)], [[case]], [bad], [good])
+        want(counts[classification] == 1
+             and bool(failures) == (classification != 'unchecked_of'),
+             f'{width}-bit count {count}: checker uses {classification}')
+        failures, counts = check([(spec, 0)], [[case]], [good], [bad])
+        want(bool(failures) == (classification == 'architectural_of')
+             and counts['unicorn_of_changes'] == (classification == 'full_turns'),
+             f'{width}-bit count {count}: checker classifies the Unicorn OF result')
+
     if os.name != 'nt' and not os.environ.get('ROTATE_CC'):
         cc = clang()
         want(not cc.lower().endswith('.exe'), f'compiler discovery picks {cc}')
@@ -638,10 +638,12 @@ def main(argv):
     for opt in sorted(opts):
         driver = compile_driver(gen_c, opt, ubsan)
         native = run_native(driver, funcs, cases_dir)
-        failures, compared, skipped = check(opt, funcs, cases, native, oracle)
+        failures, counts = check(funcs, cases, native, oracle)
         total_failures += failures
-        print(f'{opt}: {compared} defined-OF cases, {skipped} undefined-OF cases, '
-              f'{len(failures)} mismatches')
+        print(f'{opt}: {counts["architectural_of"]} architectural OF cases, '
+              f'{counts["full_turns"]} full-turn OF no-op checks '
+              f'({counts["unicorn_of_changes"]} Unicorn OF changes), '
+              f'{counts["unchecked_of"]} unchecked OF cases, {len(failures)} mismatches')
         for detail, dn, du in failures[:10]:
             print(f'  {detail}')
             if dn:

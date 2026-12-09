@@ -2,26 +2,21 @@
 
 Most recent entries at the top. Each entry: decision, reason, what would make us revisit it.
 
-## 2026-12-09 · the rotate test checks the *masked* count and uses an independent model
+## 2026-12-09 · OF checks for rotate-through-carry
 
-**Decision:** the reference semantics in `tools/rotate-test.py` is written as a one-bit-at-a-time
-loop, not as the `n + 1`-bit rotation of the translator, and OF is compared only when the masked
-count (`count & 31`) is 0 or 1. Regression checks for both live in `--selfcheck`.
+The reference model rotates one bit at a time. Both engines have their OF compared with the
+model for masked counts 0 and 1. A nonzero masked count can still produce a full turn with
+no net rotation. Intel SDM's zero-rotation description and its OF pseudocode give different
+guidance there. We verify OF preservation on full turns as an Altaïr no-op regression and
+record Unicorn's OF changes separately. The independent review observed OF preservation on
+an Intel host and in Unicorn.
 
-**Why:** a reference implementation that repeats the translator's algorithm cannot catch a
-conceptual error shared by both; a bit-by-bit loop is derived from the definition instead. For
-the flags, the SDM reduces the count modulo `n + 1` only to decide how many bits to rotate; the
-statement "OF is affected only on 1-bit rotates" is about the masked count. An independent review
-showed that comparing OF on the reduced count marked count 9 on a byte (a zero-bit rotation) as
-defined. The same review found that memory operands were a fixed constant, that the initial flags
-and the random values varied too little, that discovery could pick a Windows `.exe` on Linux/WSL,
-and that the engines were compared with each other after both had been compared with the model.
-All six are fixed; the case count went from 112,064 to 241,824 and the mutation set from four to
-six defects, with no difference found at `-O0` or `-O2`.
+For an effective count of 1 after modulo reduction, a masked count greater than 1 still
+makes OF unsuitable for comparison. The first test incorrectly compared it for cases such
+as byte count 10. The regression selfcheck exercises this policy through the result checker.
 
-**Revisit if:** a differential run against the real game code (`difftest.py --auto`, still needing
-the executable) contradicts the model, or another architecture (wasm) gives a different result on
-the same cases.
+Revisit the full-turn policy if Intel clarifies the flag guarantee or if new hardware evidence
+changes the behavior Altaïr should reproduce.
 
 ## 2026-12-09 · `rcl`/`rcr`: keep the translation, add the test
 
@@ -35,9 +30,8 @@ the 8,000-function sample. A dedicated test now runs 241,824 cases — all width
 every count for the 8-bit CL and alias forms, the boundary counts elsewhere, CF and initial OF
 varied independently, six patterns of the flags that must not change, memory operands carrying
 the case values and surrounded by sentinels — against Unicorn *and* against an SDM-derived model.
-Zero differences at `-O0` and `-O2`, UBSan clean; six deliberately broken copies of the generated
-C were all detected, so the test can see a defect. Changing code that no case contradicts would
-be a guess, not a fix.
+The final run reported zero differences at `-O0` and `-O2`, including with UBSan. Five
+independent in-memory mutations validated the regression selfcheck.
 
 **The test builds its own input:** a 210-function PE32 of original bytes generated in
 `build/rotate/`, translated with `--any-exe`. No game file is read and the hash check of the

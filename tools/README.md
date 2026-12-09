@@ -103,31 +103,29 @@ Differential test for `rcl`/`rcr`, the rotate-through-carry instructions: no gam
 
 ```sh
 source ~/.bash_exports && cargo build --release
-.venv/bin/python tools/rotate-test.py                 # -O0 and -O2, about two minutes
-.venv/bin/python tools/rotate-test.py --opt -O2 --ubsan
-.venv/bin/python tools/rotate-test.py --selfcheck      # regression checks, no compiler needed
+.venv/bin/python -I tools/rotate-test.py
+.venv/bin/python -I tools/rotate-test.py --ubsan
+.venv/bin/python -I tools/rotate-test.py --selfcheck
 ```
 
-It generates `build/rotate/rotate.exe`, a small PE32 of original bytes with one function per
-form (`rcl`/`rcr` × 8/16/32 bit × immediate-one / `CL` / `imm8` × register / memory, plus the
-three alias forms where the destination is the count register), translates it with
-`altair translate --any-exe`, then compiles the generated C with the runtime into a native
-driver and runs 241,824 cases. Each case is compared on the destination, CF, OF (only where the
-SDM defines it: masked count 0 or 1), the flags the rotation must not touch, the upper bits of
-the register, `ecx`, two untouched registers and the bytes around a memory operand, against both
-Unicorn (through `harness.py`) and an independent bit-by-bit model. The memory forms rotate the
-case values themselves, so they are not a constant-operand smoke test.
+The test builds a 210-function synthetic PE32 at `build/rotate/rotate.exe`, translates it with
+`altair translate --any-exe` and compiles the generated C with the runtime. It compares 241,824
+cases in the translated driver and Unicorn with an independent bit-by-bit model. The checker
+verifies EAX, ECX (including destinations that alias CL), CF, SF/ZF/AF/PF and the memory operand
+and its guards.
 
-`--selfcheck` runs the regression checks for the defects found while reviewing the tool (OF rule,
-model independence, memory operand diversity, flag and value variation, platform-aware
-discovery); it needs neither a compiler nor Unicorn and is what should run first after an edit.
+For a masked count of 0 or 1, both engines have their OF compared with the model. For other
+counts with an effective rotation of zero, the test separately checks Altaïr's preservation of
+input OF and reports Unicorn's observed OF changes. The test skips OF for the remaining counts.
+See `docs/analysis/translator.md` for the Intel SDM wording and test results.
 
-`--ubsan` adds `-fsanitize=undefined -fno-sanitize-recover=undefined`, so the first finding
-fails the run. The compiler is `ROTATE_CC` if set, else a `clang` under `opt/` (LLVM-MinGW),
-else `clang` on `PATH`; the `.exe` suffix is only used on Windows, so a Linux or WSL shell never
-picks a Windows binary. The driver is native rather than a ctypes library because `Ctx`
-contains `long double` and Windows' `ctypes.c_longdouble` is 8 bytes. Outcome and numbers in
-`docs/analysis/translator.md`.
+`--selfcheck` verifies serialized memory and EFLAGS, model results, and how the actual result
+checker handles both valid and intentionally corrupted records. It runs without a compiler or
+Unicorn. `--ubsan` makes undefined-behavior diagnostics fatal.
+
+The compiler is `ROTATE_CC` if set, then `clang` under `opt/`, then `clang` on `PATH`. The
+automatic search uses the platform's executable suffix. The native driver uses the compiler's
+`long double` layout for the runtime context.
 
 ## `difftrace.py`
 
