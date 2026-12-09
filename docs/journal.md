@@ -1,5 +1,34 @@
 # Journal
 
+## 2026-12-09
+
+- **`rcl`/`rcr` verified.** On a Windows machine without the game (no `E:` drive, no clang, no
+  MSVC linker) the repository was built with the GNU host toolchain plus LLVM-MinGW in `opt/`;
+  then `tools/rotate-test.py` (new) generated a PE32 fixture of original code, translated it
+  with `altair translate --any-exe`, compiled the generated C into a native driver and compared
+  112,064 cases against Unicorn and against an SDM-derived model: 0 differences at `-O0` and
+  `-O2`, UBSan clean, and the four injected defects (CF bit, RCR OF bit, count modulo, count 0)
+  were all detected. **No change to the translator**: the existing template is correct.
+  Game-dependent tests (`harness.py selftest`, `difftest.py`) were not run here.
+  → `analysis/translator.md`, `PLAN.md`, `decisions.md`, `tools/README.md`.
+- The alias cases (destination = count register) at first disagreed for the 8-bit form: the
+  fixture was calling `fixture_function()` without `dest_ecx=True`, so it loaded `eax` from the
+  value and `ecx` from the count instead of the other way round. A defect of the test, not of
+  the translator.
+- **Review follow-up.** The first review found that the test compared OF for byte count 10
+  (masked 10, effective 1). It also found constant memory operands, an oracle model using the
+  same rotation algorithm as the translator, repeated random draws, coupled status flags,
+  platform-blind tool discovery and duplicate comparisons. Initial OF already varied.
+- **Final regression checks.** The test now compares OF on a nonzero full turn as an Altaïr
+  no-op check and reports Unicorn OF changes separately. It verifies both EAX and ECX on every
+  form and reads the memory result directly from its record. Five in-memory mutations were
+  rejected by `--selfcheck` (constant serialized memory, missing serialized SF/ZF/AF/PF,
+  effective-count OF comparison, disabled native checking and a skipped alias ECX slot).
+  Windows validation ran 241,824 cases at both `-O0` and `-O2`, with and without UBSan.
+  All runs passed, including 16,416 full-turn checks per run with 0 Unicorn OF changes.
+  The Rust workspace passed 10 tests.
+  → `analysis/translator.md`, `tools/README.md`.
+
 ## 2026-11-14
 
 - Read the project document "AC1 Recompiled: piano di progetto".

@@ -97,6 +97,36 @@ source ~/.bash_exports && cargo build --release
 
 The scenarios are Python functions at the bottom of the file. Details in `docs/analysis/translator.md`.
 
+## `rotate-test.py`
+
+Differential test for `rcl`/`rcr`, the rotate-through-carry instructions: no game file needed.
+
+```sh
+source ~/.bash_exports && cargo build --release
+.venv/bin/python -I tools/rotate-test.py
+.venv/bin/python -I tools/rotate-test.py --ubsan
+.venv/bin/python -I tools/rotate-test.py --selfcheck
+```
+
+The test builds a 210-function synthetic PE32 at `build/rotate/rotate.exe`, translates it with
+`altair translate --any-exe` and compiles the generated C with the runtime. It compares 241,824
+cases in the translated driver and Unicorn with an independent bit-by-bit model. The checker
+verifies EAX, ECX (including destinations that alias CL), CF, SF/ZF/AF/PF and the memory operand
+and its guards.
+
+For a masked count of 0 or 1, both engines have their OF compared with the model. For other
+counts with an effective rotation of zero, the test separately checks Altaïr's preservation of
+input OF and reports Unicorn's observed OF changes. The test skips OF for the remaining counts.
+See `docs/analysis/translator.md` for the Intel SDM wording and test results.
+
+`--selfcheck` verifies serialized memory and EFLAGS, model results, and how the actual result
+checker handles both valid and intentionally corrupted records. It runs without a compiler or
+Unicorn. `--ubsan` makes undefined-behavior diagnostics fatal.
+
+The compiler is `ROTATE_CC` if set, then `clang` under `opt/`, then `clang` on `PATH`. The
+automatic search uses the platform's executable suffix. The native driver uses the compiler's
+`long double` layout for the runtime context.
+
 ## `difftrace.py`
 
 Replays a case of `difftest.py --auto` on the original (with the trace of the addresses
